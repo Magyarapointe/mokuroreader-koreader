@@ -16,6 +16,7 @@ Browse, download, and read manga with mokuro OCR support directly in KOReader �
 - ✅ **Dictionary integration** - long press on words to look them up in your installed dictionaries
 - ✅ **Sentence mining** support for VocabBuilder and Anki plugins
 - ✅ **Adjustable font size** for better readability
+- ✅ **Non-touch device support**: Select speech bubbles and look up words using only the D-pad / hardware keys (Kindle 4, Kindle Keyboard, Kobo with D-pad, etc.)
 - ✅ **Works on all platforms** - Kindle, Kobo, PocketBook, Android, Linux, etc.
 
 ## Installation
@@ -62,6 +63,22 @@ If you have your own manga not on the catalog:
 3. **Tap on text bubbles** to see the OCR'd text in a popup at the bottom.
 4. **Long press and drag on words** to look them up in your installed dictionaries.
 5. Add words to VocabBuilder with automatic context sentence mining!
+
+### Reading on non-touch devices (D-pad / keys)
+
+**Bubble selection (default):**
+1. Open a mokuro CBZ. Turn pages with the page keys as usual.
+2. Start KOReader's text selection crosshairs the usual way (Up/Down on most D-pad devices, or **Menu → Start text selection**). On a page with speech bubbles this outlines a bubble instead of showing the crosshairs.
+3. **Left/Right** move along the row of bubbles and wrap to the next/previous row at the ends, so holding one key goes through the whole page. **Up/Down** move to the nearest bubble above/below. **Page keys** change page, **Press** opens the OCR text, **Back** leaves.
+
+On a page with no recognised text you get the normal crosshairs. You can also start bubble selection by pressing the centre button (the Hotkeys plugin may take it first), or by assigning the **Mokuro: select speech bubble** action to a key in Hotkeys.
+
+**In the OCR text popup:**
+- The crosshairs jump from character to character (**Left/Right**) and line to line (**Up/Down**); **page keys** scroll the text
+- **Press** starts a selection at the crosshairs. With KOReader's Japanese plugin enabled it expands to the longest dictionary word. **Left/Right** adjust the selection, **Press** again looks it up in your dictionaries
+- **Back** cancels an active selection; with no selection it closes the popup
+
+If the crosshairs press lands outside any bubble, KOReader's Comic Panel Zoom takes over (turn it off in **Tools → Mokuro Reader → Comic Panel Zoom**).
 
 ## Settings
 

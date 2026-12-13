@@ -9,6 +9,9 @@ local socket = require("socket")
 local socketutil = require("socketutil")
 local url = require("socket.url")
 local ltn12 = require("ltn12")
+local lfs = require("libs/libkoreader-lfs")
+local Trapper = require("ui/trapper")
+local UIManager = require("ui/uimanager")
 local logger = require("logger")
 local util = require("util")
 local _ = require("gettext")
@@ -119,10 +122,31 @@ function MokuroCatalog:setServerUrl(server_url)
     end
 end
 
+-- The folder the user is browsing in the file manager, or the folder of the book being read
+function MokuroCatalog:getCurrentFolder()
+    local ok, FileManager = pcall(require, "apps/filemanager/filemanager")
+    if ok and FileManager.instance and FileManager.instance.file_chooser
+            and FileManager.instance.file_chooser.path then
+        return FileManager.instance.file_chooser.path
+    end
+    local ok_reader, ReaderUI = pcall(require, "apps/reader/readerui")
+    if ok_reader and ReaderUI.instance and ReaderUI.instance.document
+            and ReaderUI.instance.document.file then
+        return ReaderUI.instance.document.file:match("^(.*)/[^/]*$")
+    end
+    return nil
+end
+
+-- A fixed download folder (optional) wins; otherwise the folder the user is currently in
 function MokuroCatalog:getDownloadDir()
     local saved = G_reader_settings:readSetting("mokuro_download_dir")
     if saved and saved ~= "" then
-        return saved:gsub("/+$", "")
+        return (saved:gsub("/+$", ""))
+    end
+    local current = self:getCurrentFolder()
+    if current and current ~= "" then
+        local clean = current:gsub("/+$", "")
+        return clean ~= "" and clean or "/"
     end
     -- Standard user storage directories by platform
     if util.pathExists("/mnt/us") then
@@ -143,6 +167,10 @@ function MokuroCatalog:setDownloadDir(path)
         local clean = path:gsub("/+$", "")
         G_reader_settings:saveSetting("mokuro_download_dir", clean)
     end
+end
+
+function MokuroCatalog:clearDownloadDir()
+    G_reader_settings:delSetting("mokuro_download_dir")
 end
 
 function MokuroCatalog:getTitleLang()
@@ -406,17 +434,52 @@ function MokuroCatalog:fetchManifest(series_name, volume_name, callback, error_c
     end
 end
 
+-- Volume number from a volume name such as "azumanga_daioh_1", "Vol. 03" or "v2 (2019)"
+local function extract_volume_number(volume_name)
+    local clean = volume_name:gsub("%b()", " ")
+    clean = clean:gsub("%b[]", " ")
+    local n = clean:match("[Vv][Oo][Ll][Uu]?[Mm]?[Ee]?[%.%s_%-]*(%d+)")
+        or clean:match("[%s_%-][Vv](%d+)")
+        or clean:match("^[Vv](%d+)")
+        or clean:match("[Tt][Oo][Mm][Ee]?[%.%s_%-]*(%d+)")
+        or clean:match("(%d+)[^%d]*$")
+    return n and tonumber(n) or nil
+end
+
+-- Remember the library so file names can use the series title (per the title language setting)
+function MokuroCatalog:setLibrary(series_list)
+    self.series_by_name = {}
+    for i, s in ipairs(series_list or {}) do
+        if type(s) == "table" and s.name then
+            self.series_by_name[s.name] = s
+        end
+    end
+end
+
+function MokuroCatalog:getSeriesFileTitle(series_name)
+    local item = self.series_by_name and self.series_by_name[series_name]
+    local title = item and self:formatSeriesTitle(item) or series_name
+    return sanitize_filename(title)
+end
+
 -- Get local file paths for a series volume
 function MokuroCatalog:getVolumeLocalPaths(series_name, volume_name)
+    -- Files go straight into the download folder (no per-series subfolder), named
+    -- "<series title> <volume number>", e.g. "Azumanga Daioh 01"
     local download_dir = self:getDownloadDir()
-    local series_folder = sanitize_filename(series_name)
-    local volume_stem = sanitize_filename(volume_name)
-    local series_dir = download_dir .. "/" .. series_folder
+    local title = self:getSeriesFileTitle(series_name)
+    local number = extract_volume_number(volume_name)
+    local volume_stem
+    if number then
+        volume_stem = string.format("%s %02d", title, number)
+    else
+        volume_stem = title .. " " .. sanitize_filename((volume_name:gsub("_", " ")))
+    end
 
-    local cbz_path = series_dir .. "/" .. volume_stem .. ".cbz"
-    local mokuro_path = series_dir .. "/" .. volume_stem .. ".mokuro"
+    local cbz_path = download_dir .. "/" .. volume_stem .. ".cbz"
+    local mokuro_path = download_dir .. "/" .. volume_stem .. ".mokuro"
 
-    return cbz_path, mokuro_path, series_dir
+    return cbz_path, mokuro_path, download_dir
 end
 
 -- Check if a volume is downloaded locally
@@ -451,23 +514,15 @@ function MokuroCatalog:getDownloadedVolumesCount(series_name, volume_list)
     return count
 end
 
--- Stream download a single file with throttled progress and cancellation support
-function MokuroCatalog:downloadFile(remote_url, local_path, expected_size, progress_cb, callback, error_cb, cancel_token)
-    local dir = local_path:match("^(.-)[^/]+$")
-    if dir and dir ~= "" then
-        util.makePath(dir)
-    end
-
-    local part_path = local_path .. ".part"
+-- Stream one URL into part_path. Returns true, or nil plus an error message.
+function MokuroCatalog:transferToFile(full_url, part_path, expected_size, progress_cb, cancel_token)
     local f, err = io.open(part_path, "wb")
     if not f then
-        if error_cb then error_cb(_("Failed to open file for writing:\n") .. tostring(err)) end
-        return false
+        return nil, _("Failed to open file for writing:\n") .. tostring(err)
     end
 
     local downloaded = 0
-    local last_progress_bytes = 0
-    local last_progress_time = os.time()
+    local last_progress_time = 0
 
     local function custom_sink(chunk, sink_err)
         if cancel_token and cancel_token.cancelled then
@@ -486,23 +541,17 @@ function MokuroCatalog:downloadFile(remote_url, local_path, expected_size, progr
                 return nil, write_err or "disk write error"
             end
             downloaded = downloaded + #chunk
-            local now = os.time()
-            -- Throttle progress callback to at most once per second or when complete
-            if progress_cb and (now ~= last_progress_time or (expected_size and expected_size > 0 and downloaded >= expected_size)) then
-                last_progress_bytes = downloaded
-                last_progress_time = now
-                progress_cb(downloaded, expected_size or 0)
+            if progress_cb then
+                local now = socket.gettime()
+                if now - last_progress_time >= 0.5
+                        or (expected_size and expected_size > 0 and downloaded >= expected_size) then
+                    last_progress_time = now
+                    progress_cb(downloaded, expected_size or 0)
+                end
             end
             return 1
         end
     end
-
-    local full_url = remote_url
-    if remote_url:sub(1, 1) == "/" then
-        full_url = self:getServerUrl() .. remote_url
-    end
-
-    logger.info("MokuroCatalog: Downloading from", full_url, "to", part_path)
 
     -- Large files: 30s block timeout, -1 disables total timeout so transfers never cut off
     socketutil:set_timeout(30, -1)
@@ -520,12 +569,81 @@ function MokuroCatalog:downloadFile(remote_url, local_path, expected_size, progr
     pcall(function() f:close() end)
 
     if cancel_token and cancel_token.cancelled then
+        return nil, "cancelled"
+    end
+    if code == 200 then
+        return true
+    end
+    logger.err("MokuroCatalog: Download failed for", full_url, "code:", code, "error:", status)
+    return nil, status or tostring(code) or _("Network download failed")
+end
+
+-- Download a single file. When get_trap_widget is given and we run inside a Trapper:wrap()
+-- coroutine, the transfer runs in a subprocess so the UI stays responsive and the user can
+-- abort it from the trap widget (the progress dialog). Progress is read from the .part file.
+function MokuroCatalog:downloadFile(remote_url, local_path, expected_size, progress_cb, callback, error_cb, cancel_token, get_trap_widget)
+    local dir = local_path:match("^(.-)[^/]+$")
+    if dir and dir ~= "" then
+        util.makePath(dir)
+    end
+
+    local part_path = local_path .. ".part"
+
+    local full_url = remote_url
+    if remote_url:sub(1, 1) == "/" then
+        full_url = self:getServerUrl() .. remote_url
+    end
+
+    logger.info("MokuroCatalog: Downloading from", full_url, "to", part_path)
+
+    local trap_widget
+    if get_trap_widget and coroutine.running() then
+        if progress_cb then
+            progress_cb(0, expected_size or 0) -- creates the progress dialog
+        end
+        trap_widget = get_trap_widget()
+    end
+
+    local ok, err
+    if trap_widget then
+        local poll
+        poll = function()
+            local size = lfs.attributes(part_path, "size") or 0
+            if progress_cb then
+                progress_cb(size, expected_size or 0)
+            end
+            UIManager:scheduleIn(0.5, poll)
+        end
+        UIManager:scheduleIn(0.5, poll)
+
+        local completed, result = Trapper:dismissableRunInSubprocess(function()
+            local ok_t, err_t = self:transferToFile(full_url, part_path, expected_size, nil, nil)
+            if ok_t then return "OK" end
+            return "ERR:" .. tostring(err_t)
+        end, trap_widget, true)
+        UIManager:unschedule(poll)
+
+        if not completed then
+            -- The user aborted from the progress dialog
+            if cancel_token then cancel_token.cancelled = true end
+        elseif result == "OK" then
+            ok = true
+        else
+            local msg = result and result:gsub("^ERR:", "")
+            err = (msg and msg ~= "") and msg or _("Network download failed")
+        end
+    else
+        ok, err = self:transferToFile(full_url, part_path, expected_size, progress_cb, cancel_token)
+    end
+
+    if cancel_token and cancel_token.cancelled then
         if util.pathExists(part_path) then os.remove(part_path) end
         if error_cb then error_cb(_("Download cancelled")) end
         return false
     end
 
-    if code == 200 then
+    if ok then
+        local downloaded = lfs.attributes(part_path, "size") or 0
         -- Final 100% progress notification
         if progress_cb then
             progress_cb(downloaded, downloaded)
@@ -534,8 +652,8 @@ function MokuroCatalog:downloadFile(remote_url, local_path, expected_size, progr
         if util.pathExists(local_path) then
             os.remove(local_path)
         end
-        local ok, ren_err = os.rename(part_path, local_path)
-        if not ok then
+        local renamed, ren_err = os.rename(part_path, local_path)
+        if not renamed then
             -- Fallback copy if rename fails
             local rf = io.open(part_path, "rb")
             local wf = io.open(local_path, "wb")
@@ -558,8 +676,7 @@ function MokuroCatalog:downloadFile(remote_url, local_path, expected_size, progr
         return true
     else
         if util.pathExists(part_path) then os.remove(part_path) end
-        local err_msg = status or tostring(code) or _("Network download failed")
-        logger.err("MokuroCatalog: Download failed for", full_url, "code:", code, "error:", err_msg)
+        local err_msg = err or _("Network download failed")
         if error_cb then
             error_cb(err_msg)
         end
@@ -568,7 +685,7 @@ function MokuroCatalog:downloadFile(remote_url, local_path, expected_size, progr
 end
 
 -- Download complete volume: both CBZ archive and Mokuro OCR metadata
-function MokuroCatalog:downloadVolume(series_name, volume_name, progress_cb, callback, error_cb, cancel_token)
+function MokuroCatalog:downloadVolume(series_name, volume_name, progress_cb, callback, error_cb, cancel_token, get_trap_widget)
     local cbz_path, mokuro_path, series_dir = self:getVolumeLocalPaths(series_name, volume_name)
     util.makePath(series_dir)
 
@@ -611,16 +728,22 @@ function MokuroCatalog:downloadVolume(series_name, volume_name, progress_cb, cal
                     callback(cbz_path, mokuro_path)
                 end
             end, function(err)
+                if cancel_token and cancel_token.cancelled then
+                    -- The user aborted: discard the partial volume
+                    if util.pathExists(cbz_path) then os.remove(cbz_path) end
+                    if error_cb then error_cb(_("Download cancelled")) end
+                    return
+                end
                 -- If OCR file download fails, warn but CBZ is still usable if internal mokuro exists
                 logger.warn("MokuroCatalog: OCR download failed:", err)
                 if callback then
                     callback(cbz_path, nil)
                 end
-            end, cancel_token)
+            end, cancel_token, get_trap_widget)
 
         end, function(err)
             if error_cb then error_cb(err) end
-        end, cancel_token)
+        end, cancel_token, get_trap_widget)
 
     end, function(err)
         if error_cb then error_cb(err) end

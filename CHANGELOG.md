@@ -2,6 +2,30 @@
 
 All notable changes to the Mokuro Reader plugin will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- Non-touch device support: starting KOReader's text selection crosshairs on a mokuro page outlines a speech bubble. Left/Right move along the row and wrap to the next/previous row, Up/Down move to the nearest bubble above/below, Press opens the OCR text, Back leaves and Menu opens the reader menu
+- "Mokuro: select speech bubble" action for Hotkeys, Gestures and Profiles
+- Crosshairs selection in the OCR popup that jumps from character to character; with KOReader's Japanese plugin enabled the selection expands to the longest dictionary word
+- Catalog: genre filter next to search and sort
+- Catalog: downloads can be aborted from the progress dialog; progress shows downloaded / total size and speed
+
+### Changed
+- The OCR popup uses the default font set for books and is only as tall as its text
+- Downloads go into the folder you are browsing (no per-series subfolder); a fixed folder is still available in the download folder setting
+- Downloaded files are named "<series title> <volume number>" (e.g. "Azumanga Daioh 01"), following the title language setting
+- Downloaded volumes are labelled "Downloaded"
+- Download progress uses the same progress bar dialog as KOReader's updater
+- Catalog entries moved to the Tools tab; reading settings moved to the Document tab and only show while reading a book
+- Opening a volume from the catalog closes the catalog
+
+### Fixed
+- The download confirmation dialog no longer stays on screen over the progress bar
+- Home exits the book from bubble selection and the OCR popup
+- Catalog icons use glyphs from KOReader's bundled symbols font (the emoji showed as boxes) and volume info is no longer dimmed
+- No "Loaded N pages" message when opening a book
+
 ## [7.1.0] - 2025-11-23
 
 ### Added
